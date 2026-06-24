@@ -1,3 +1,5 @@
+import "./global.css";
+
 export const metadata = {
   title: "Take-home sandbox",
   description: "Backend developer take-home",
