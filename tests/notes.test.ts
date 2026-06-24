@@ -1,22 +1,91 @@
-import { describe, it } from "vitest";
-// import { afterAll, beforeAll, expect } from "vitest";
-// import { asUser, asOwner, pool, ALICE, BOB, ACME, GLOBEX } from "./helpers";
-
-// TODO: prove your `notes` feature is tenant-isolated.
-//
-// Two things to know about the harness (see tests/helpers.ts):
-//   - asUser(userId, async (q) => { ... }) runs as a signed-in user with RLS
-//     enforced, then ROLLS BACK — great for assertions, but it can't leave data
-//     behind for another query to see.
-//   - asOwner(sql, params) runs as the DB owner and BYPASSES RLS. Use it in
-//     beforeAll to seed committed notes for BOTH groups, and in afterAll to
-//     clean up (await asOwner("delete from notes")).
-//
-// At minimum, prove a user can see/insert their OWN group's notes but NOT
-// another group's. Seeded users: ALICE = Acme, BOB = Globex, CAROL = both.
-// Close the pool in afterAll: await pool.end().
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { asOwner, asUser, pool, ACME, GLOBEX, ALICE, BOB, CAROL } from "./helpers";
 
 describe("notes", () => {
-  it.todo("a member sees only their own group's notes");
-  it.todo("a user cannot insert a note into a group they don't belong to");
+  beforeAll(async () => {
+    await asOwner("delete from notes");
+    await asOwner(
+      `
+        insert into notes (group_id, author_id, body)
+        values
+          ($1, $2, 'Acme private note'),
+          ($3, $4, 'Globex private note')
+      `,
+      [ACME, ALICE, GLOBEX, BOB],
+    );
+  });
+
+  afterAll(async () => {
+    await asOwner("delete from notes").catch(() => {});
+    await pool.end();
+  });
+
+  it("shows members only notes from their groups", async () => {
+    const aliceRows = await asUser(
+      ALICE,
+      async (q) => (await q("select group_id, body from notes order by body")).rows,
+    );
+    const bobRows = await asUser(
+      BOB,
+      async (q) => (await q("select group_id, body from notes order by body")).rows,
+    );
+    const carolRows = await asUser(
+      CAROL,
+      async (q) => (await q("select group_id, body from notes order by body")).rows,
+    );
+
+    expect(aliceRows).toEqual([{ group_id: ACME, body: "Acme private note" }]);
+    expect(bobRows).toEqual([{ group_id: GLOBEX, body: "Globex private note" }]);
+    expect(carolRows).toEqual([
+      { group_id: ACME, body: "Acme private note" },
+      { group_id: GLOBEX, body: "Globex private note" },
+    ]);
+  });
+
+  it("lets members insert notes for their own group", async () => {
+    const rows = await asUser(
+      ALICE,
+      async (q) =>
+        (
+          await q(
+            `
+              insert into notes (group_id, author_id, body)
+              values ($1, $2, 'Alice draft')
+              returning group_id, author_id, body
+            `,
+            [ACME, ALICE],
+          )
+        ).rows,
+    );
+
+    expect(rows).toEqual([{ group_id: ACME, author_id: ALICE, body: "Alice draft" }]);
+  });
+
+  it("blocks inserts into groups the user does not belong to", async () => {
+    await expect(
+      asUser(ALICE, async (q) =>
+        q(
+          `
+            insert into notes (group_id, author_id, body)
+            values ($1, $2, 'Bad tenant')
+          `,
+          [GLOBEX, ALICE],
+        ),
+      ),
+    ).rejects.toThrow(/row-level security/i);
+  });
+
+  it("blocks author forgery", async () => {
+    await expect(
+      asUser(ALICE, async (q) =>
+        q(
+          `
+            insert into notes (group_id, author_id, body)
+            values ($1, $2, 'Forged author')
+          `,
+          [ACME, BOB],
+        ),
+      ),
+    ).rejects.toThrow(/row-level security/i);
+  });
 });
